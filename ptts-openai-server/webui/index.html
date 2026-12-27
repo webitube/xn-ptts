@@ -84,6 +84,8 @@
     grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
     gap: 12px;
   }
+  .grid.four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .grid .full { grid-column: 1 / -1; }
   label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
   label.check { flex-direction: row; align-items: center; gap: 6px; color: var(--text); }
   input, select, textarea {
@@ -184,8 +186,8 @@
   <section id="panel-tts" class="panel active">
     <h2>Text to Speech — OpenAI API <code>POST /v1/audio/speech</code></h2>
     <p class="hint">Streams the response and plays it. <code>pcm</code> is wrapped in a WAV header for playback. Choose the model with the header combobox.</p>
-    <div class="grid">
-      <label>Text <textarea id="tts-text" rows="5" maxlength="4096">Hello from Phonon.</textarea></label>
+    <div class="grid four">
+      <label class="full">Text <textarea id="tts-text" rows="5" maxlength="4096">Hello from Phonon.</textarea></label>
       <label>Voice <select id="tts-voice"></select></label>
       <label>Response format
         <select id="tts-format">
