@@ -27,6 +27,9 @@ tmp/
 # Model weights. Checkpoints are downloaded or kept outside the repo, never committed.
 *.safetensors
 *.gguf
+# Local model downloads and vendored native libs (see build-windows.bat).
+models/
+vendor/
 .DS_Store
 .claude
 
