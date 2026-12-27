@@ -766,6 +766,13 @@ impl<Q: BackendQ> SynthApi for SynthOf<Q> {
         Ok(())
     }
 
+    fn voice_embedding(&self, name: &str) -> Result<Option<(Vec<f32>, Vec<usize>)>> {
+        let Some(voice) = self.voices.get(name) else { return Ok(None) };
+        let shape = voice.emb.dims().to_vec();
+        let data = voice.emb.to::<f32>()?.to_vec()?;
+        Ok(Some((data, shape)))
+    }
+
     fn set_conditions(&mut self, conditions: HashMap<String, String>) -> Result<()> {
         let resolved = self.conditioners.resolve(&self.cfg, &conditions)?;
         for (voice, sum) in self.cfg.voices.iter().zip(resolved.voices) {
@@ -2143,6 +2150,11 @@ pub trait SynthApi: sealed::Sealed + Send + Sync {
         channels: usize,
         frames: usize,
     ) -> Result<()>;
+
+    /// A registered voice's embedding as `(data, shape)` in f32, laid out as
+    /// [`Self::add_voice_from_embedding`] takes it: `[1, frames, dim]`. `None` when no voice has
+    /// that name. For saving a voice registered from audio to a file, as `create_voice` writes.
+    fn voice_embedding(&self, name: &str) -> Result<Option<(Vec<f32>, Vec<usize>)>>;
 
     fn set_conditions(&mut self, conditions: HashMap<String, String>) -> Result<()>;
 

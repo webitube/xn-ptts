@@ -55,9 +55,8 @@ pub fn choices(models_dir: &Path, loaded: Option<&str>) -> Vec<Choice> {
         } else {
             (format!("hf://gradium/{id}"), false)
         };
-        let is_loaded = loaded.is_some_and(|name| {
-            name == *id || name == format!("gradium/{id}") || name == source
-        });
+        let is_loaded = loaded
+            .is_some_and(|name| name == *id || name == format!("gradium/{id}") || name == source);
         out.push(Choice {
             id: (*id).to_string(),
             source,
@@ -125,7 +124,7 @@ pub async fn load(State(tts): State<TtsManager>, body: axum::body::Bytes) -> Res
             StatusCode::OK,
             serde_json::json!({
                 "id": app.model_name,
-                "languages": app.synth.languages(),
+                "languages": app.synth().languages().to_vec(),
             }),
         ),
         Err(e) => error(StatusCode::BAD_REQUEST, Some("model"), e.to_string()),

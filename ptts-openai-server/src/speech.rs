@@ -150,8 +150,9 @@ pub async fn speech(State(tts): State<TtsManager>, body: Bytes) -> Response {
     let Some(app) = tts.current().await else {
         return not_served("text-to-speech", "--model");
     };
+    let voices = app.voice_names();
     let checked =
-        check(&body, &app.voices, &app.aliases, app.ignore_speed, app.sample_rate, app.rewrites);
+        check(&body, &voices, &app.aliases, app.ignore_speed, app.sample_rate, app.rewrites);
     let Checked { input, voice, format, content_type, normalize } = match checked {
         Ok(checked) => checked,
         Err((param, message)) => return error(StatusCode::BAD_REQUEST, param, message),
@@ -163,7 +164,7 @@ pub async fn speech(State(tts): State<TtsManager>, body: Bytes) -> Response {
     let voice = voice.unwrap_or_else(|| app.default_voice.clone());
     let mut opts = SpeechOptions::default().seed(next_seed(app.seed_base)).voice(voice);
     if let Some(normalize) = normalize {
-        if let Some(warning) = normalize.language_warning(app.synth.languages()) {
+        if let Some(warning) = normalize.language_warning(app.synth().languages()) {
             tracing::warn!("{warning}");
         }
         opts = opts.normalize(normalize);
@@ -186,7 +187,12 @@ pub async fn speech(State(tts): State<TtsManager>, body: Bytes) -> Response {
         {
             return;
         }
-        let stream = match app.synth.stream_with(&input, &opts) {
+        // The lock is held only while the generation is set up: the stream owns what it needs.
+        let stream = {
+            let synth = app.synth();
+            synth.stream_with(&input, &opts)
+        };
+        let stream = match stream {
             Ok(stream) => stream,
             Err(e) => {
                 let _ = started_tx.send(Err(e));
@@ -292,7 +298,15 @@ pub async fn voices(State(tts): State<TtsManager>) -> Response {
     let Some(app) = tts.current().await else {
         return not_served("text-to-speech", "--model");
     };
-    let body = serde_json::json!({ "voices": app.voices, "aliases": app.aliases.to_json() });
+    let synth = app.synth();
+    let config = synth.config();
+    let body = serde_json::json!({
+        "voices": app.voice_names(),
+        "aliases": app.aliases.to_json(),
+        "cloning": synth.supports_voice_cloning(),
+        "min_prompt_seconds": config.audio_prompt_min_duration,
+        "max_prompt_seconds": config.audio_prompt_max_duration,
+    });
     json(StatusCode::OK, body)
 }
 
@@ -399,7 +413,9 @@ mod tests {
             StatusCode::TOO_MANY_REQUESTS
         );
         assert_eq!(
-            speech(State(manager(Some(app.clone()))), Bytes::from_static(b"invalid")).await.status(),
+            speech(State(manager(Some(app.clone()))), Bytes::from_static(b"invalid"))
+                .await
+                .status(),
             StatusCode::BAD_REQUEST
         );
         assert_eq!(crate::api::health().await.status(), StatusCode::OK);
@@ -463,7 +479,8 @@ mod tests {
         .expect("failed startup leaked its slot")
         .unwrap();
         drop(permit);
-        let response = speech(State(manager(Some(app.clone()))), request("Hello from Phonon.")).await;
+        let response =
+            speech(State(manager(Some(app.clone()))), request("Hello from Phonon.")).await;
         assert_eq!(response.status(), StatusCode::OK);
         let audio = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024).await.unwrap();
         assert!(!audio.is_empty());

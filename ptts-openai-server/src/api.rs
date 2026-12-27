@@ -16,7 +16,7 @@ pub async fn models(State((tts, asr)): State<(TtsManager, Option<AsrApp>)>) -> R
     if let Some(tts) = tts.current().await {
         data.push(serde_json::json!({
             "id": tts.model_name, "object": "model", "created": 0, "owned_by": "gradium",
-            "languages": tts.synth.languages(),
+            "languages": tts.synth().languages().to_vec(),
         }));
     }
     if let Some(asr) = asr {

@@ -21,5 +21,6 @@ echo WebSocket server on ws://127.0.0.1:8080  (model: %ROOT%\models\phonon-31m-e
     --tts-quant q8 ^
     --lang %PTTS_LANG% ^
     --voice-catalog "%ROOT%\models\phonon-voices" ^
+    --voice-dir "%ROOT%\models\voices" ^
     --addr 127.0.0.1:8080 ^
     %*

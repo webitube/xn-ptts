@@ -18,7 +18,9 @@ mod catalog;
 pub struct TtsApp(Arc<Inner>);
 
 pub struct Inner {
-    pub synth: Synth,
+    /// The loaded model. Locked so a voice can be registered at runtime; readers hold it only
+    /// while a generation is set up, not while it streams.
+    pub synth: std::sync::RwLock<Synth>,
     pub requests: Arc<tokio::sync::Semaphore>,
     /// Set when the model is swapped out: in-flight requests stop and release their slot.
     pub cancel: Arc<AtomicBool>,
@@ -32,7 +34,8 @@ pub struct Inner {
     pub normalize: Normalize,
     /// The rewrites of a request that names its own language.
     pub rewrites: Rules,
-    pub voices: Vec<String>,
+    /// Registered voice names, sorted. Replaced when a voice is added at runtime.
+    pub voices: std::sync::RwLock<Vec<String>>,
     /// The language the voice catalog gives each of its voices served, by voice name.
     pub voice_languages: HashMap<String, String>,
     /// The voice of requests that name none, or name `default`: `--voice`, else the
@@ -52,6 +55,18 @@ impl std::ops::Deref for TtsApp {
 
     fn deref(&self) -> &Inner {
         &self.0
+    }
+}
+
+impl TtsApp {
+    /// The loaded model, locked for reading.
+    pub fn synth(&self) -> std::sync::RwLockReadGuard<'_, Synth> {
+        self.synth.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The registered voice names, sorted.
+    pub fn voice_names(&self) -> Vec<String> {
+        self.voices.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 }
 
@@ -180,7 +195,7 @@ async fn load_located(
     );
 
     Ok(TtsApp(Arc::new(Inner {
-        synth,
+        synth: std::sync::RwLock::new(synth),
         requests: Arc::new(tokio::sync::Semaphore::new(max_concurrent_requests.get())),
         cancel: Arc::new(AtomicBool::new(false)),
         max_concurrent: max_concurrent_requests.get(),
@@ -189,7 +204,7 @@ async fn load_located(
         normalize,
         rewrites,
         voice_languages: voice_languages.into_iter().filter(|(v, _)| voices.contains(v)).collect(),
-        voices,
+        voices: std::sync::RwLock::new(voices),
         default_voice,
         aliases,
         ignore_speed: compat.ignore_speed,
@@ -220,12 +235,21 @@ pub struct TtsLoader {
 }
 
 impl TtsLoader {
+    /// Where cloned voices are saved: `--voice-dir`, else `<models-dir>/voices`.
+    pub fn cloned_voices_dir(&self) -> PathBuf {
+        self.voice_dir.clone().unwrap_or_else(|| self.models_dir.join("voices"))
+    }
+
     /// Load `model`, normalizing as `lang` when given, else as the model's only language,
     /// else as `--lang`.
     pub async fn load(&self, model: &str, lang: Option<&str>) -> Result<TtsApp> {
-        let (m, source) =
-            crate::startup::locate_tts(model, self.quant, self.device, self.max_concurrent_requests)
-                .await?;
+        let (m, source) = crate::startup::locate_tts(
+            model,
+            self.quant,
+            self.device,
+            self.max_concurrent_requests,
+        )
+        .await?;
         let normalize = match lang {
             Some(lang) => lang.parse::<Normalize>()?.with_rules(self.rewrites),
             None => match m.config.languages.as_slice() {
@@ -233,10 +257,15 @@ impl TtsLoader {
                 _ => self.base_normalize,
             },
         };
+        // Cloned voices are saved to `<models-dir>/voices` when --voice-dir is not set, so load
+        // them from there too. A missing folder is not an error, and not worth a warning.
+        let default_dir = self.models_dir.join("voices");
+        let voice_dir =
+            self.voice_dir.as_ref().or_else(|| default_dir.is_dir().then_some(&default_dir));
         load_located(
             m,
             source,
-            self.voice_dir.as_ref(),
+            voice_dir,
             self.voice_catalog.as_deref(),
             self.default_voice.as_deref(),
             self.device,
@@ -420,10 +449,10 @@ mod checkpoint_tests {
         .await;
         std::fs::remove_dir_all(extra_dir).unwrap();
         let state = loaded.unwrap();
-        assert!(!state.voices.iter().any(|v| v == "invalid"));
-        assert_eq!(state.synth.quant(), checkpoint.quant);
+        assert!(!state.voice_names().iter().any(|v| v == "invalid"));
+        assert_eq!(state.synth().quant(), checkpoint.quant);
         assert_eq!(state.sample_rate, checkpoint.config.mimi.sample_rate as u32);
-        let audio = state.synth.say("Hello from Phonon.").unwrap();
+        let audio = state.synth().say("Hello from Phonon.").unwrap();
         assert!(audio.len() > state.sample_rate as usize / 4);
         assert!(audio.iter().all(|x| x.is_finite()));
         assert!(audio.iter().any(|x| x.abs() > 0.01));

@@ -134,6 +134,7 @@
   }
   .hint { font-size: 12.5px; color: var(--muted); margin: 0 0 12px; }
   .hint code { color: var(--accent); }
+  .hint.warn { color: var(--warn); }
   .ignored {
     margin-top: 16px;
     padding: 12px 14px;
@@ -175,6 +176,7 @@
 
 <nav class="tabs">
   <button class="tab active" data-tab="tts">TTS (OpenAI)</button>
+  <button class="tab" data-tab="voices">Clone voice</button>
   <button class="tab" data-tab="stt">STT (OpenAI)</button>
   <button class="tab" data-tab="ws-tts">TTS (WebSocket)</button>
   <button class="tab" data-tab="ws-asr">STT (WebSocket)</button>
@@ -221,6 +223,22 @@
       <span id="tts-status" class="status"></span>
     </div>
     <pre id="tts-out" class="out"></pre>
+  </section>
+
+  <!-- Clone voice -->
+  <section id="panel-voices" class="panel">
+    <h2>Clone a voice <code>POST /v1/audio/voices</code></h2>
+    <p class="hint">Upload about 10 seconds of clean speech, or a <code>.safetensors</code> voice embedding, and give it a name. The voice is registered on the loaded model and saved to the voice directory, so it survives restarts and model swaps. It then appears in the Voice dropdown on the TTS tab and the WebSocket TTS tab.</p>
+    <p id="clone-capability" class="hint"></p>
+    <div class="grid">
+      <label>Voice name <input id="clone-name" maxlength="64" placeholder="e.g. my-voice"></label>
+      <label>Audio sample or voice file <input id="clone-file" type="file" accept="audio/*,.safetensors"></label>
+    </div>
+    <div class="row">
+      <button id="clone-submit">Clone voice</button>
+      <span id="clone-status" class="status"></span>
+    </div>
+    <pre id="clone-out" class="out"></pre>
   </section>
 
   <!-- OpenAI STT -->
@@ -365,6 +383,9 @@ const state = {
   models: [],
   languages: [],
   available: [],
+  cloning: false,
+  minPrompt: 2.5,
+  maxPrompt: 10,
 };
 
 // ---------- generic helpers ----------
@@ -671,6 +692,9 @@ async function refreshServer() {
     if (res.ok) {
       state.voices = out.voices.voices || [];
       state.aliases = out.voices.aliases || {};
+      state.cloning = out.voices.cloning !== false;
+      if (typeof out.voices.min_prompt_seconds === "number") state.minPrompt = out.voices.min_prompt_seconds;
+      if (typeof out.voices.max_prompt_seconds === "number") state.maxPrompt = out.voices.max_prompt_seconds;
     }
   } catch (e) {
     out.errors.voices = String(e);
@@ -687,8 +711,80 @@ async function refreshServer() {
   populateVoices();
   populateLanguages();
   populateModels();
+  updateCloneCapability();
   $("#server-out").textContent = JSON.stringify(out, null, 2);
   setStatus(status, "loaded", "ok");
+}
+
+// ---------- clone voice ----------
+
+function updateCloneCapability() {
+  const el = $("#clone-capability");
+  if (!el) return;
+  if (state.cloning) {
+    el.textContent = "Audio cloning is available on this model: upload " + state.minPrompt + " to " + state.maxPrompt + " seconds of speech. A .safetensors voice embedding also works.";
+    el.className = "hint";
+  } else {
+    el.textContent = "This model has no speaker encoder, so it cannot clone from audio. Upload a .safetensors voice embedding instead (create_voice makes one from a checkpoint that has the speaker encoder).";
+    el.className = "hint warn";
+  }
+}
+
+async function cloneVoice() {
+  const status = $("#clone-status");
+  const out = $("#clone-out");
+  out.textContent = "";
+  const name = $("#clone-name").value.trim();
+  const file = $("#clone-file").files[0];
+  if (!name) {
+    setStatus(status, "enter a voice name", "warn");
+    return;
+  }
+  if (!file) {
+    setStatus(status, "choose an audio sample or .safetensors file", "warn");
+    return;
+  }
+  const send = async (overwrite) => {
+    const fd = new FormData();
+    fd.append("name", name);
+    fd.append("file", file);
+    if (overwrite) fd.append("overwrite", "true");
+    return fetch("/v1/audio/voices", { method: "POST", body: fd });
+  };
+  setStatus(status, "cloning…");
+  try {
+    let res = await send(false);
+    if (res.status === 409) {
+      const body = await res.json().catch(() => null);
+      const message = (body && body.error && body.error.message) || "a voice with that name already exists";
+      if (!confirm(message + "\n\nReplace it?")) {
+        setStatus(status, "cancelled", "warn");
+        out.textContent = message;
+        return;
+      }
+      res = await send(true);
+    }
+    const body = await res.json().catch(() => null);
+    if (!res.ok) {
+      const message = (body && body.error && body.error.message) || ("HTTP " + res.status);
+      setStatus(status, "HTTP " + res.status, "err");
+      out.textContent = message;
+      return;
+    }
+    out.textContent = JSON.stringify(body, null, 2);
+    state.voices = body.voices || state.voices;
+    state.aliases = body.aliases || state.aliases;
+    if (typeof body.cloning === "boolean") state.cloning = body.cloning;
+    populateVoices();
+    updateCloneCapability();
+    const sel = $("#tts-voice");
+    if (sel) sel.value = body.voice || name;
+    const saved = body.saved ? "saved to " + body.saved : "not saved (in memory only)";
+    setStatus(status, "voice '" + (body.voice || name) + "' ready — " + saved, "ok");
+  } catch (e) {
+    setStatus(status, "error", "err");
+    out.textContent = String(e);
+  }
 }
 
 // ---------- OpenAI TTS ----------
@@ -1040,6 +1136,22 @@ function init() {
     a.href = URL.createObjectURL(lastTtsBlob);
     a.download = "speech." + $("#tts-format").value;
     a.click();
+  });
+
+  $("#clone-submit").addEventListener("click", cloneVoice);
+  $("#clone-name").addEventListener("input", () => {
+    const name = $("#clone-name").value.trim().toLowerCase();
+    const status = $("#clone-status");
+    if (!name) {
+      setStatus(status, "");
+      return;
+    }
+    const existing = state.voices.find((v) => v.toLowerCase() === name);
+    if (existing) {
+      setStatus(status, "a voice named '" + existing + "' already exists; you will be asked to confirm replacing it", "warn");
+    } else {
+      setStatus(status, "");
+    }
   });
 
   $("#stt-transcribe").addEventListener("click", sttTranscribe);

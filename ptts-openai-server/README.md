@@ -108,7 +108,17 @@ client.audio.speech.create(model="tts-1", voice="default", input="Hello.").write
 | `model`, `instructions`, `stream_format` | Accepted and ignored. The reply is always the audio bytes, streamed as they are generated. |
 | `language` | Not OpenAI's: the language this request's text is normalized as, in place of `--lang`, one of the codes `--lang` takes, or `none`. For a checkpoint trained on several languages, such as `phonon-40m-multilingual`. |
 
-Errors use OpenAI's shape, `{"error": {"message", "type", "param", "code"}}`, so client SDKs report them as usual. `GET /v1/models` names the loaded checkpoint and lists the `languages` its config declares. `GET /v1/audio/voices` answers `{"voices": [...], "aliases": {"alias": "voice"}}`: aliases are not in `voices`, so a client that offers that list offers only real voices. `GET /health` answers `{"status": "ok"}`. There is no authentication: an `Authorization` header is ignored. A failure after the audio has started can only cut the response short. Audio buffering is bounded through the model workers and HTTP response. A slow reader pauses generation; closing the response cancels generation and releases its workers. A client that stops reading for 30 seconds has its response ended and its slot freed. A streamed `wav` has no length in its header, which a few strict parsers reject; `mp3` or `pcm` suit those.
+Errors use OpenAI's shape, `{"error": {"message", "type", "param", "code"}}`, so client SDKs report them as usual. `GET /v1/models` names the loaded checkpoint and lists the `languages` its config declares. `GET /v1/audio/voices` answers `{"voices": [...], "aliases": {"alias": "voice"}, "cloning": true, "min_prompt_seconds": 2.5, "max_prompt_seconds": 10.0}`: aliases are not in `voices`, so a client that offers that list offers only real voices, and `cloning` says whether the loaded model can clone from audio. `GET /health` answers `{"status": "ok"}`. There is no authentication: an `Authorization` header is ignored. A failure after the audio has started can only cut the response short. Audio buffering is bounded through the model workers and HTTP response. A slow reader pauses generation; closing the response cancels generation and releases its workers. A client that stops reading for 30 seconds has its response ended and its slot freed. A streamed `wav` has no length in its header, which a few strict parsers reject; `mp3` or `pcm` suit those.
+
+## Voice cloning
+
+`POST /v1/audio/voices` registers a voice on the loaded model from a multipart upload: `name`, `file` (about 10 seconds of clean speech in any format the decoder reads, or a `.safetensors` voice embedding), and optionally `overwrite=true` to replace an existing voice of the same name. A name that already exists is a 409 unless `overwrite` is set.
+
+```bash
+curl http://localhost:8880/v1/audio/voices -F name=my-voice -F file=@sample.wav
+```
+
+The voice is saved as `<name>.safetensors` in `--voice-dir` (`PTTS_VOICE_DIR`), or in `<models-dir>/voices` when that is not set, so it is loaded again on restart and model swap. The embedding carries the speaker encoder's `model_ext`, and a checkpoint whose `embeddings_ext` does not list it skips the voice. Cloning from audio needs the checkpoint's speaker encoder; the published checkpoints do not ship one, so upload a `.safetensors` embedding (as `create_voice` writes) or use a checkpoint that carries it. `GET /v1/audio/voices` reports `"cloning": true` when the loaded model can clone from audio. The web UI's **Clone voice** tab does the same, and the new voice appears in the TTS voice list.
 
 ## Speech to text
 

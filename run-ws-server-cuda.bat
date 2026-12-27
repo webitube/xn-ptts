@@ -27,5 +27,6 @@ echo WebSocket server (CUDA) on ws://127.0.0.1:8080  (model: %ROOT%\models\phono
     --tts-quant f32 ^
     --lang %PTTS_LANG% ^
     --voice-catalog "%ROOT%\models\phonon-voices" ^
+    --voice-dir "%ROOT%\models\voices" ^
     --addr 127.0.0.1:8080 ^
     %*

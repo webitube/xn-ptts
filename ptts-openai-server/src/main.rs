@@ -9,6 +9,7 @@ mod speech;
 mod startup;
 mod transcription;
 mod tts_model;
+mod voices;
 mod webui;
 mod wyoming;
 
@@ -55,7 +56,12 @@ struct Args {
 
     /// Folder of local checkpoints the web UI can switch to, one per subfolder. A known model
     /// id with a folder here loads from disk instead of the Hub.
-    #[arg(long, env = "PTTS_MODELS_DIR", default_value = "models", help_heading = "Text to speech")]
+    #[arg(
+        long,
+        env = "PTTS_MODELS_DIR",
+        default_value = "models",
+        help_heading = "Text to speech"
+    )]
     models_dir: std::path::PathBuf,
 
     /// Deprecated: a local model or a bare Hugging Face repo ID. Use --model.
@@ -66,9 +72,10 @@ struct Args {
     #[arg(long, env = "PTTS_REVISION", hide = true)]
     revision: Option<String>,
 
-    /// Optional directory of additional voice safetensors to load. Each
-    /// `*.safetensors` file is loaded as a voice keyed by its file stem; load
-    /// errors are logged and skipped rather than fatal.
+    /// Directory of additional voice safetensors to load, and where voices cloned through
+    /// `POST /v1/audio/voices` are saved. Each `*.safetensors` file is loaded as a voice keyed
+    /// by its file stem; load errors are logged and skipped rather than fatal. Cloned voices
+    /// are saved to `<models-dir>/voices` when this is not set.
     #[arg(long, env = "PTTS_VOICE_DIR", help_heading = "Text to speech")]
     voice_dir: Option<std::path::PathBuf>,
 
@@ -252,9 +259,10 @@ async fn main() -> Result<()> {
         .route("/", get(webui::index))
         .route("/ui", get(webui::index))
         .route("/v1/audio/speech", post(speech::speech))
-        .route("/v1/audio/voices", get(speech::voices))
+        .route("/v1/audio/voices", get(speech::voices).post(voices::clone_voice))
         .route("/v1/models/available", get(models::available))
         .route("/v1/models/load", post(models::load))
+        .layer(axum::extract::DefaultBodyLimit::max(transcription::MAX_UPLOAD_BYTES))
         .with_state(tts_manager.clone())
         .merge(
             Router::new()

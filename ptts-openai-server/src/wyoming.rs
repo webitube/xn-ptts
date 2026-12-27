@@ -62,7 +62,7 @@ pub type Pcm = Box<dyn Iterator<Item = ptts::Result<Vec<f32>>>>;
 
 impl Speaker for TtsApp {
     fn speak(&self, text: &str, opts: &SpeechOptions) -> ptts::Result<Pcm> {
-        Ok(Box::new(self.synth.stream_with(text, opts)?))
+        Ok(Box::new(self.synth().stream_with(text, opts)?))
     }
 }
 
@@ -100,12 +100,13 @@ impl Server<TtsApp> {
         info.insert("tts".into(), json!([]));
         let tts = match tts {
             Some(app) => {
+                let voices = app.voice_names();
                 let languages = voice_languages(app)?;
-                info.insert("tts".into(), json!([tts_program(app, &languages)]));
+                info.insert("tts".into(), json!([tts_program(app, &voices, &languages)]));
                 let normalize = languages.into_iter().map(|(v, (_, n))| (v, n)).collect();
                 Some(Tts {
                     speaker: app.clone(),
-                    voices: app.voices.clone(),
+                    voices,
                     default_voice: app.default_voice.clone(),
                     normalize,
                     requests: app.requests.clone(),
@@ -131,7 +132,8 @@ impl Server<TtsApp> {
 /// catalog voice, with the server's `--rewrites`, and `--lang` for any other. A catalog language
 /// the normalizer does not know is listed, and its text left as written.
 fn voice_languages(app: &TtsApp) -> anyhow::Result<HashMap<String, (String, Normalize)>> {
-    languages_of(&app.voices, &app.voice_languages, app.normalize, app.rewrites)
+    let voices = app.voice_names();
+    languages_of(&voices, &app.voice_languages, app.normalize, app.rewrites)
 }
 
 /// [`voice_languages`] for `voices`, given the catalog's language for some of them, `normalize`
@@ -157,9 +159,14 @@ fn languages_of(
     Ok(voices.iter().map(|v| (v.clone(), language(v))).collect())
 }
 
-fn tts_program(app: &TtsApp, languages: &HashMap<String, (String, Normalize)>) -> Value {
+fn tts_program(
+    app: &TtsApp,
+    voices: &[String],
+    languages: &HashMap<String, (String, Normalize)>,
+) -> Value {
     let attribution = json!({ "name": app.model_name, "url": app.model_url });
-    let voices: Vec<_> = (app.voices.iter())
+    let voices: Vec<_> = voices
+        .iter()
         .map(|v| {
             json!({
                 "name": v, "description": v, "attribution": attribution, "installed": true,
