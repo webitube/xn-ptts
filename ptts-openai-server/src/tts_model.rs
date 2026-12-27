@@ -6,7 +6,9 @@ use ptts::comp::{GainConfig, LimiterConfig, ModuleConfig};
 use ptts::preprocess::{Normalize, Rules};
 use ptts::synth::{DeviceKind, Quant, Synth};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[path = "../../ptts-server-common/catalog.rs"]
 mod catalog;
@@ -18,6 +20,10 @@ pub struct TtsApp(Arc<Inner>);
 pub struct Inner {
     pub synth: Synth,
     pub requests: Arc<tokio::sync::Semaphore>,
+    /// Set when the model is swapped out: in-flight requests stop and release their slot.
+    pub cancel: Arc<AtomicBool>,
+    /// The number of request slots, so a swap can wait for all of them.
+    pub max_concurrent: usize,
     /// The checkpoint that loaded: its repo id, or for a local config the name of its folder.
     pub model_name: String,
     /// Where the checkpoint is from: its Hub page, or this repository for a local folder.
@@ -69,6 +75,7 @@ fn output_level(gain_db: f32) -> Result<Vec<ModuleConfig>> {
 }
 
 /// Load the model named by `model`. The source is required.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn load(
     model: &str,
@@ -86,9 +93,46 @@ pub async fn load(
     max_concurrent_requests: std::num::NonZeroUsize,
     compat: &Compat,
 ) -> Result<TtsApp> {
-    let post_process = output_level(gain_db)?;
     let (m, source) =
         crate::startup::locate_tts(model, quant, device, max_concurrent_requests).await?;
+    load_located(
+        m,
+        source,
+        voice_dir,
+        voice_catalog,
+        default_voice,
+        device,
+        temperature,
+        seed_base,
+        normalize,
+        rewrites,
+        conditions,
+        gain_db,
+        max_concurrent_requests,
+        compat,
+    )
+    .await
+}
+
+/// Load an already located checkpoint.
+#[allow(clippy::too_many_arguments)]
+async fn load_located(
+    m: ptts::checkpoint::Checkpoint,
+    source: crate::startup::ModelSource,
+    voice_dir: Option<&std::path::PathBuf>,
+    voice_catalog: Option<&str>,
+    default_voice: Option<&str>,
+    device: DeviceKind,
+    temperature: f32,
+    seed_base: u64,
+    normalize: Normalize,
+    rewrites: Rules,
+    conditions: &[(String, String)],
+    gain_db: f32,
+    max_concurrent_requests: std::num::NonZeroUsize,
+    compat: &Compat,
+) -> Result<TtsApp> {
+    let post_process = output_level(gain_db)?;
     let extra = catalog::discover(&m.config, normalize.as_str(), voice_dir, voice_catalog).await?;
     let frame_rate = m.config.mimi.frame_rate;
     let mut builder = m
@@ -138,6 +182,8 @@ pub async fn load(
     Ok(TtsApp(Arc::new(Inner {
         synth,
         requests: Arc::new(tokio::sync::Semaphore::new(max_concurrent_requests.get())),
+        cancel: Arc::new(AtomicBool::new(false)),
+        max_concurrent: max_concurrent_requests.get(),
         model_name: source.name().to_owned(),
         model_url: source.url(),
         normalize,
@@ -151,6 +197,118 @@ pub async fn load(
         sample_rate,
         frame_size,
     })))
+}
+
+/// The settings a reload reuses: everything except the model and its language.
+pub struct TtsLoader {
+    pub device: DeviceKind,
+    pub quant: Quant,
+    pub voice_dir: Option<PathBuf>,
+    pub voice_catalog: Option<String>,
+    pub default_voice: Option<String>,
+    pub temperature: f32,
+    pub seed_base: u64,
+    pub rewrites: Rules,
+    /// The language `--lang` names, used when a model lists several languages.
+    pub base_normalize: Normalize,
+    pub conditions: Vec<(String, String)>,
+    pub gain_db: f32,
+    pub max_concurrent_requests: std::num::NonZeroUsize,
+    pub compat: Compat,
+    /// Folder of local checkpoints the UI can switch to.
+    pub models_dir: PathBuf,
+}
+
+impl TtsLoader {
+    /// Load `model`, normalizing as `lang` when given, else as the model's only language,
+    /// else as `--lang`.
+    pub async fn load(&self, model: &str, lang: Option<&str>) -> Result<TtsApp> {
+        let (m, source) =
+            crate::startup::locate_tts(model, self.quant, self.device, self.max_concurrent_requests)
+                .await?;
+        let normalize = match lang {
+            Some(lang) => lang.parse::<Normalize>()?.with_rules(self.rewrites),
+            None => match m.config.languages.as_slice() {
+                [only] => only.parse::<Normalize>()?.with_rules(self.rewrites),
+                _ => self.base_normalize,
+            },
+        };
+        load_located(
+            m,
+            source,
+            self.voice_dir.as_ref(),
+            self.voice_catalog.as_deref(),
+            self.default_voice.as_deref(),
+            self.device,
+            self.temperature,
+            self.seed_base,
+            normalize,
+            self.rewrites,
+            &self.conditions,
+            self.gain_db,
+            self.max_concurrent_requests,
+            &self.compat,
+        )
+        .await
+    }
+}
+
+/// The loaded model, swappable at runtime, and the settings a reload reuses.
+#[derive(Clone)]
+pub struct TtsManager(Arc<ManagerInner>);
+
+struct ManagerInner {
+    slot: tokio::sync::RwLock<Option<TtsApp>>,
+    loader: TtsLoader,
+}
+
+impl TtsManager {
+    pub fn new(app: Option<TtsApp>, loader: TtsLoader) -> Self {
+        Self(Arc::new(ManagerInner { slot: tokio::sync::RwLock::new(app), loader }))
+    }
+
+    /// The loaded model, cloned out of the lock. `None` when the server serves no TTS.
+    pub async fn current(&self) -> Option<TtsApp> {
+        self.0.slot.read().await.clone()
+    }
+
+    pub fn loader(&self) -> &TtsLoader {
+        &self.0.loader
+    }
+
+    /// Unload the current model, cancelling its in-flight requests, and load `model`.
+    /// Requests wait for the new model while this runs. On failure the old model is restored.
+    pub async fn swap(&self, model: &str, lang: Option<&str>) -> Result<TtsApp> {
+        let mut guard = self.0.slot.write().await;
+        let old = guard.take();
+        if let Some(old) = &old {
+            old.cancel.store(true, Ordering::Relaxed);
+            let sem = old.requests.clone();
+            let mut held = Vec::new();
+            while held.len() < old.max_concurrent {
+                let want = (old.max_concurrent - held.len()).min(u32::MAX as usize) as u32;
+                match sem.acquire_many(want).await {
+                    Ok(permit) => held.push(permit),
+                    Err(_) => break,
+                }
+            }
+            drop(held);
+        }
+        match self.0.loader.load(model, lang).await {
+            Ok(app) => {
+                *guard = Some(app.clone());
+                drop(old);
+                Ok(app)
+            }
+            Err(e) => {
+                if let Some(old) = &old {
+                    old.cancel.store(false, Ordering::Relaxed);
+                }
+                *guard = old;
+                Err(e)
+            }
+        }
+    }
 }
 
 /// The voice of requests that name none: `requested` (`--voice`) matched as a request's `voice`

@@ -16,6 +16,7 @@ if not exist "%EXE%" (
 
 if not defined CUDA_VERSION set "CUDA_VERSION=13.2"
 set "CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v%CUDA_VERSION%"
+if exist "%CUDA_PATH%\bin\x64" set "PATH=%CUDA_PATH%\bin\x64;%PATH%"
 if exist "%CUDA_PATH%\bin" set "PATH=%CUDA_PATH%\bin;%PATH%"
 
 if not defined PTTS_LANG set "PTTS_LANG=en"

@@ -5,7 +5,7 @@
 use crate::api::{busy, error, json, not_served};
 use crate::compat::{Aliases, OPENAI_VOICES};
 use crate::encoder::{Encoder, Format};
-use crate::tts_model::TtsApp;
+use crate::tts_model::TtsManager;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{StatusCode, header};
@@ -146,8 +146,10 @@ fn check(
     Ok(Checked { input: req.input, voice, format, content_type, normalize })
 }
 
-pub async fn speech(State(app): State<Option<TtsApp>>, body: Bytes) -> Response {
-    let Some(app) = app else { return not_served("text-to-speech", "--model") };
+pub async fn speech(State(tts): State<TtsManager>, body: Bytes) -> Response {
+    let Some(app) = tts.current().await else {
+        return not_served("text-to-speech", "--model");
+    };
     let checked =
         check(&body, &app.voices, &app.aliases, app.ignore_speed, app.sample_rate, app.rewrites);
     let Checked { input, voice, format, content_type, normalize } = match checked {
@@ -173,11 +175,15 @@ pub async fn speech(State(app): State<Option<TtsApp>>, body: Bytes) -> Response 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<std::io::Result<Vec<u8>>>(16);
     let frame = app.frame_size as usize;
     let sample_rate = app.sample_rate;
+    let cancel = app.cancel.clone();
     tokio::task::spawn_blocking(move || {
         // Keep the slot until encoding ends and SpeechStream joins its workers,
         // including when the client disconnects or model startup fails.
         let _permit = permit;
-        if started_tx.is_closed() || tx.is_closed() {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed)
+            || started_tx.is_closed()
+            || tx.is_closed()
+        {
             return;
         }
         let stream = match app.synth.stream_with(&input, &opts) {
@@ -191,7 +197,7 @@ pub async fn speech(State(app): State<Option<TtsApp>>, body: Bytes) -> Response 
             // The handler was cancelled during setup. Dropping the stream joins its workers.
             return;
         }
-        if let Err(e) = encode(stream, format, frame, sample_rate, &tx, SEND_TIMEOUT) {
+        if let Err(e) = encode(stream, format, frame, sample_rate, &tx, SEND_TIMEOUT, &cancel) {
             tracing::warn!(error = %e, "speech request failed after it started");
             send_within(&tx, Err(std::io::Error::other(e.to_string())), SEND_TIMEOUT);
         }
@@ -225,6 +231,7 @@ fn encode(
     sample_rate: u32,
     tx: &tokio::sync::mpsc::Sender<std::io::Result<Vec<u8>>>,
     timeout: std::time::Duration,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> anyhow::Result<()> {
     let send = |bytes: Vec<u8>| bytes.is_empty() || send_within(tx, Ok(bytes), timeout);
     let mut encoder = Encoder::new(format, sample_rate)?;
@@ -234,8 +241,14 @@ fn encode(
     // A chunk can carry several frames, and the Opus encoder wants one at a time.
     let mut stream = stream;
     while !tx.is_closed() {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
         let Some(chunk) = stream.next() else { break };
         for pcm in chunk?.chunks(frame) {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(());
+            }
             if !send(encoder.encode(pcm)?) {
                 return Ok(());
             }
@@ -275,8 +288,10 @@ pub fn next_seed(base: u64) -> u64 {
 /// The registered voices, as `{"voices": [...]}`, and the aliases set for them, as
 /// `"aliases": {"alias": "voice"}`. Aliases are not in `voices`, so a client that offers that
 /// list offers only real voices.
-pub async fn voices(State(app): State<Option<TtsApp>>) -> Response {
-    let Some(app) = app else { return not_served("text-to-speech", "--model") };
+pub async fn voices(State(tts): State<TtsManager>) -> Response {
+    let Some(app) = tts.current().await else {
+        return not_served("text-to-speech", "--model");
+    };
     let body = serde_json::json!({ "voices": app.voices, "aliases": app.aliases.to_json() });
     json(StatusCode::OK, body)
 }
@@ -301,6 +316,29 @@ mod tests {
         check(body.as_bytes(), &voices, &Aliases::default(), false, PCM_RATE, Rules::DEFAULT)
             .unwrap_err()
             .0
+    }
+
+    fn manager(app: Option<crate::tts_model::TtsApp>) -> crate::tts_model::TtsManager {
+        use ptts::synth::{DeviceKind, Quant};
+        crate::tts_model::TtsManager::new(
+            app,
+            crate::tts_model::TtsLoader {
+                device: DeviceKind::Cpu,
+                quant: Quant::Q80,
+                voice_dir: None,
+                voice_catalog: None,
+                default_voice: None,
+                temperature: 0.3,
+                seed_base: 7,
+                rewrites: Rules::DEFAULT,
+                base_normalize: "en".parse().unwrap(),
+                conditions: vec![],
+                gain_db: 0.0,
+                max_concurrent_requests: std::num::NonZeroUsize::new(1).unwrap(),
+                compat: Compat::default(),
+                models_dir: std::path::PathBuf::from("models"),
+            },
+        )
     }
 
     /// A server started with `--openai-voices default`, `--voice-alias narrator=Toby` and
@@ -357,24 +395,24 @@ mod tests {
         };
         let permit = app.requests.clone().try_acquire_owned().unwrap();
         assert_eq!(
-            speech(State(Some(app.clone())), request("Hello.")).await.status(),
+            speech(State(manager(Some(app.clone()))), request("Hello.")).await.status(),
             StatusCode::TOO_MANY_REQUESTS
         );
         assert_eq!(
-            speech(State(Some(app.clone())), Bytes::from_static(b"invalid")).await.status(),
+            speech(State(manager(Some(app.clone()))), Bytes::from_static(b"invalid")).await.status(),
             StatusCode::BAD_REQUEST
         );
         assert_eq!(crate::api::health().await.status(), StatusCode::OK);
         assert_eq!(
-            crate::api::models(State((Some(app.clone()), None))).await.status(),
+            crate::api::models(State((manager(Some(app.clone())), None))).await.status(),
             StatusCode::OK
         );
-        assert_eq!(super::voices(State(Some(app.clone()))).await.status(), StatusCode::OK);
+        assert_eq!(super::voices(State(manager(Some(app.clone())))).await.status(), StatusCode::OK);
         drop(permit);
 
         // Poll only through task startup, then drop the request before response headers.
         let mut pending =
-            Box::pin(speech(State(Some(app.clone())), request("Hello before headers.")));
+            Box::pin(speech(State(manager(Some(app.clone()))), request("Hello before headers.")));
         std::future::poll_fn(|cx| {
             assert!(pending.as_mut().poll(cx).is_pending());
             std::task::Poll::Ready(())
@@ -393,13 +431,13 @@ mod tests {
 
         // Hold an unread response so the producer fills its bounded output channel.
         let response = speech(
-            State(Some(app.clone())),
+            State(manager(Some(app.clone()))),
             request(&"Long speech keeps this slot busy. ".repeat(100)),
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
-            speech(State(Some(app.clone())), request("Hello.")).await.status(),
+            speech(State(manager(Some(app.clone()))), request("Hello.")).await.status(),
             StatusCode::TOO_MANY_REQUESTS
         );
         drop(response);
@@ -414,7 +452,7 @@ mod tests {
 
         // Normalization removes an emoji-only input after admission, during startup.
         assert_eq!(
-            speech(State(Some(app.clone())), request("😀")).await.status(),
+            speech(State(manager(Some(app.clone()))), request("😀")).await.status(),
             StatusCode::BAD_REQUEST
         );
         let permit = tokio::time::timeout(
@@ -425,7 +463,7 @@ mod tests {
         .expect("failed startup leaked its slot")
         .unwrap();
         drop(permit);
-        let response = speech(State(Some(app.clone())), request("Hello from Phonon.")).await;
+        let response = speech(State(manager(Some(app.clone()))), request("Hello from Phonon.")).await;
         assert_eq!(response.status(), StatusCode::OK);
         let audio = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024).await.unwrap();
         assert!(!audio.is_empty());
@@ -457,8 +495,9 @@ mod tests {
         let full = Arc::new(tokio::sync::Notify::new());
         let stream = EndlessAudio(produced.clone(), dropped.clone(), full.clone());
         let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let cancel = AtomicBool::new(false);
         let producer = tokio::task::spawn_blocking(move || {
-            encode(stream, Format::Pcm, 480, PCM_RATE, &tx, SEND_TIMEOUT)
+            encode(stream, Format::Pcm, 480, PCM_RATE, &tx, SEND_TIMEOUT, &cancel)
         });
         tokio::time::timeout(Duration::from_secs(2), full.notified()).await.unwrap();
         // Sixteen queued frames plus the one blocked on sending.
@@ -474,8 +513,9 @@ mod tests {
 
         let stream = std::iter::repeat_with(|| Ok(vec![0.1; 480]));
         let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
         let producer = tokio::task::spawn_blocking(move || {
-            encode(stream, Format::Pcm, 480, PCM_RATE, &tx, Duration::from_millis(100))
+            encode(stream, Format::Pcm, 480, PCM_RATE, &tx, Duration::from_millis(100), &cancel)
         });
         // `rx` stays open and unread, as with a connected client that stopped reading.
         tokio::time::timeout(Duration::from_secs(5), producer).await.unwrap().unwrap().unwrap();

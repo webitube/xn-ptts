@@ -18,10 +18,12 @@ if not defined PTTS_MODEL set "PTTS_MODEL=%ROOT%\models\phonon-31m-en"
 if not defined PTTS_QUANT set "PTTS_QUANT=q8"
 if not defined PTTS_LANG set "PTTS_LANG=en"
 if not defined PTTS_VOICE_CATALOG set "PTTS_VOICE_CATALOG=%ROOT%\models\phonon-voices"
+if not defined PTTS_MODELS_DIR set "PTTS_MODELS_DIR=%ROOT%\models"
 if not defined PTTS_ADDR set "PTTS_ADDR=127.0.0.1:8880"
 
 rem LAME DLL used for MP3 output.
 set "PATH=%ROOT%\vendor\lame\bin;%PATH%"
 
 echo OpenAI-compatible server on http://%PTTS_ADDR%  (model: %PTTS_MODEL%)
+echo Web UI: http://%PTTS_ADDR%/
 "%EXE%" %*

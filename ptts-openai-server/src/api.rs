@@ -4,16 +4,16 @@
 //! `POST /v1/audio/transcriptions`.
 
 use crate::asr_model::AsrApp;
-use crate::tts_model::TtsApp;
+use crate::tts_model::TtsManager;
 use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
 /// The models this server serves: its text-to-speech checkpoint with the languages its config
 /// declares, and its speech-to-text export with the language it was made for.
-pub async fn models(State((tts, asr)): State<(Option<TtsApp>, Option<AsrApp>)>) -> Response {
+pub async fn models(State((tts, asr)): State<(TtsManager, Option<AsrApp>)>) -> Response {
     let mut data = vec![];
-    if let Some(tts) = tts {
+    if let Some(tts) = tts.current().await {
         data.push(serde_json::json!({
             "id": tts.model_name, "object": "model", "created": 0, "owned_by": "gradium",
             "languages": tts.synth.languages(),

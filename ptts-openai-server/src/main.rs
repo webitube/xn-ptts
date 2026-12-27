@@ -2,12 +2,14 @@ mod api;
 mod asr_model;
 mod compat;
 mod encoder;
+mod models;
 mod mp3;
 mod speech;
 #[path = "../../ptts-server-common/startup.rs"]
 mod startup;
 mod transcription;
 mod tts_model;
+mod webui;
 mod wyoming;
 
 use anyhow::{Context, Result};
@@ -50,6 +52,11 @@ struct Args {
     /// and cached on first use; `none` serves no text-to-speech.
     #[arg(long, visible_alias = "tts-model", env = "PTTS_MODEL", help_heading = "Text to speech")]
     model: Option<String>,
+
+    /// Folder of local checkpoints the web UI can switch to, one per subfolder. A known model
+    /// id with a folder here loads from disk instead of the Hub.
+    #[arg(long, env = "PTTS_MODELS_DIR", default_value = "models", help_heading = "Text to speech")]
+    models_dir: std::path::PathBuf,
 
     /// Deprecated: a local model or a bare Hugging Face repo ID. Use --model.
     #[arg(long, env = "PTTS_CONFIG", hide = true)]
@@ -224,6 +231,7 @@ async fn main() -> Result<()> {
     // The weight loading after the download is CPU-bound and blocks the runtime thread, which is
     // fine here: nothing is served until it is done.
     let (tts, asr) = (load_tts(&args).await?, load_asr(&args).await?);
+    let tts_manager = tts_model::TtsManager::new(tts.clone(), tts_loader(&args)?);
     let mut routes = vec![];
     routes.extend(tts.as_ref().map(|_| "/v1/audio/speech"));
     routes.extend(asr.as_ref().map(|_| "/v1/audio/transcriptions"));
@@ -241,9 +249,13 @@ async fn main() -> Result<()> {
     // Every route is there; one of a direction without a model answers 501.
     let upload_limit = axum::extract::DefaultBodyLimit::max(transcription::MAX_UPLOAD_BYTES);
     let app = Router::new()
+        .route("/", get(webui::index))
+        .route("/ui", get(webui::index))
         .route("/v1/audio/speech", post(speech::speech))
         .route("/v1/audio/voices", get(speech::voices))
-        .with_state(tts.clone())
+        .route("/v1/models/available", get(models::available))
+        .route("/v1/models/load", post(models::load))
+        .with_state(tts_manager.clone())
         .merge(
             Router::new()
                 .route("/v1/audio/transcriptions", post(transcription::transcriptions))
@@ -254,7 +266,7 @@ async fn main() -> Result<()> {
             Router::new()
                 .route("/v1/models", get(api::models))
                 .route("/health", get(api::health))
-                .with_state((tts, asr)),
+                .with_state((tts_manager, asr)),
         )
         .layer(tower_http::trace::TraceLayer::new_for_http());
 
@@ -276,6 +288,12 @@ async fn load_tts(args: &Args) -> Result<Option<tts_model::TtsApp>> {
         "--lang (PTTS_LANG) is required to serve text-to-speech: the language text is \
          normalized as (`none` serves it as written); --model none serves none",
     )?;
+    let loader = tts_loader(args)?;
+    Ok(Some(loader.load(&source, Some(lang)).await?))
+}
+
+/// The settings a model reload reuses: everything except the model and its language.
+fn tts_loader(args: &Args) -> Result<tts_model::TtsLoader> {
     let device = args.device.parse::<DeviceKind>()?;
     let quant = match args.quant.as_deref() {
         None => Quant::F32,
@@ -285,7 +303,10 @@ async fn load_tts(args: &Args) -> Result<Option<tts_model::TtsApp>> {
     // would catch them, but only after the checkpoint is on disk.
     quant.check_device(device)?;
     let rewrites = args.rewrites.parse::<Rules>()?;
-    let normalize = lang.parse::<Normalize>()?.with_rules(rewrites);
+    let base_normalize = match args.lang.as_deref() {
+        Some(lang) => lang.parse::<Normalize>()?.with_rules(rewrites),
+        None => Normalize::OFF,
+    };
     let mut conditions = Vec::new();
     // Empty entries are skipped: compose files often pass `PTTS_CONDITION=` for none, which
     // clap reads as one empty value, and a trailing comma leaves one too.
@@ -293,22 +314,28 @@ async fn load_tts(args: &Args) -> Result<Option<tts_model::TtsApp>> {
         let (name, value) = condition.split_once('=').context("--condition takes NAME=VALUE")?;
         conditions.push((name.to_string(), value.to_string()));
     }
-    let app = tts_model::load(
-        &source,
-        args.voice_dir.as_ref(),
-        Some(args.voice_catalog.as_str()).filter(|c| !c.is_empty()),
-        // Compose files pass `PTTS_VOICE=` for none.
-        args.voice.as_deref().map(str::trim).filter(|v| !v.is_empty()),
+    Ok(tts_model::TtsLoader {
         device,
         quant,
-        args.temperature,
-        args.seed,
-        normalize,
+        voice_dir: args.voice_dir.clone(),
+        voice_catalog: Some(args.voice_catalog.as_str())
+            .filter(|c| !c.is_empty())
+            .map(str::to_string),
+        // Compose files pass `PTTS_VOICE=` for none.
+        default_voice: args
+            .voice
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string),
+        temperature: args.temperature,
+        seed_base: args.seed,
         rewrites,
-        &conditions,
-        args.gain_db,
-        args.max_concurrent_requests,
-        &compat::Compat {
+        base_normalize,
+        conditions,
+        gain_db: args.gain_db,
+        max_concurrent_requests: args.max_concurrent_requests,
+        compat: compat::Compat {
             voice_aliases: args.voice_aliases.clone(),
             // Compose files pass `PTTS_OPENAI_VOICES=` for none.
             openai_voices: args
@@ -319,9 +346,8 @@ async fn load_tts(args: &Args) -> Result<Option<tts_model::TtsApp>> {
                 .map(str::to_string),
             ignore_speed: args.ignore_speed,
         },
-    )
-    .await?;
-    Ok(Some(app))
+        models_dir: args.models_dir.clone(),
+    })
 }
 
 /// The speech-to-text model, if `--asr-model` names one.
