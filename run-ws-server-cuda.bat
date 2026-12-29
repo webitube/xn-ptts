@@ -21,9 +21,9 @@ if exist "%CUDA_PATH%\bin" set "PATH=%CUDA_PATH%\bin;%PATH%"
 
 if not defined PTTS_LANG set "PTTS_LANG=en"
 
-echo WebSocket server (CUDA) on ws://127.0.0.1:8080  (model: %ROOT%\models\phonon-31m-en)
+echo WebSocket server (CUDA) on ws://%ADDR%  (model: %ROOT%\models\phonon-6.8m-en)
 "%EXE%" ^
-    --tts-model "%ROOT%\models\phonon-31m-en" ^
+    --tts-model "%ROOT%\models\phonon-6.8m-en" ^
     --tts-quant f32 ^
     --lang %PTTS_LANG% ^
     --voice-catalog "%ROOT%\models\phonon-voices" ^

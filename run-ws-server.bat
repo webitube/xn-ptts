@@ -15,9 +15,9 @@ if not exist "%EXE%" (
 
 if not defined PTTS_LANG set "PTTS_LANG=en"
 
-echo WebSocket server on ws://127.0.0.1:8080  (model: %ROOT%\models\phonon-31m-en)
+echo WebSocket server on ws://127.0.0.1:8080  (model: %ROOT%\models\phonon-6.8m-en)
 "%EXE%" ^
-    --tts-model "%ROOT%\models\phonon-31m-en" ^
+    --tts-model "%ROOT%\models\phonon-6.8m-en" ^
     --tts-quant q8 ^
     --lang %PTTS_LANG% ^
     --voice-catalog "%ROOT%\models\phonon-voices" ^

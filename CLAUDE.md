@@ -254,3 +254,4 @@ holds them, and it writes the low-rank text table already projected.
 - `target-cpu=native` is on by default for host builds and `apple-m1` on the macOS CI release lane; do not assume binaries are portable.
 - macOS x86_64 disables AVX/AVX2 (`.cargo/config.toml`), keep that in mind when benchmarking.
 - The single workspace version (`workspace.package.version`) is shared by every workspace crate and the `ptts` workspace dep — update them together.
+- The Windows `.bat` scripts (`run-*.bat`, `build-windows*.bat`, `stop-servers.bat`) redirect with `>nul` / `2>nul`, which discards output under `cmd.exe` (where `nul` is a reserved device name) but creates a literal file named `nul` in the working directory under `sh`/Git Bash, which does not reserve it. Run the `.bat` files from a POSIX shell as `cmd //c script.bat`, or use `2>/dev/null` in `sh` commands, rather than relying on `>nul` there.

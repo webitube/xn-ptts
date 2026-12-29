@@ -14,7 +14,7 @@ if not exist "%EXE%" (
     exit /b 1
 )
 
-if not defined PTTS_MODEL set "PTTS_MODEL=%ROOT%\models\phonon-31m-en"
+if not defined PTTS_MODEL set "PTTS_MODEL=%ROOT%\models\phonon-6.8m-en"
 if not defined PTTS_QUANT set "PTTS_QUANT=q8"
 if not defined PTTS_LANG set "PTTS_LANG=en"
 if not defined PTTS_VOICE_CATALOG set "PTTS_VOICE_CATALOG=%ROOT%\models\phonon-voices"
